@@ -5,13 +5,21 @@ const schema = new mongoose.Schema(
     title: { type: String, default: 'Untitled meeting' },
     sourceType: {
       type: String,
-      enum: ['transcript', 'audio', 'video'],
+      enum: ['transcript', 'audio', 'video', 'nylas'],
       default: 'transcript',
     },
     originalName: String,
     storageKey: String,
     mimeType: String,
     fileSize: Number,
+    // Set when a Nylas Notetaker bot records a live meeting instead of a file upload.
+    meetingLink: String,
+    nylas: {
+      notetakerId: { type: String, index: true },
+      state: String,
+      meetingState: String,
+      joinTime: Date,
+    },
     transcript: { type: String, default: '' },
     transcriptLines: [
       { id: String, speaker: String, text: String, timestamp: String, startSeconds: Number },
@@ -21,7 +29,7 @@ const schema = new mongoose.Schema(
     speakers: [{ name: String, wordCount: Number, sentiment: String }],
     processingStatus: {
       type: String,
-      enum: ['uploaded', 'queued', 'processing', 'completed', 'failed'],
+      enum: ['uploaded', 'scheduled', 'recording', 'queued', 'processing', 'completed', 'failed', 'cancelled'],
       default: 'uploaded',
     },
     processingError: String,

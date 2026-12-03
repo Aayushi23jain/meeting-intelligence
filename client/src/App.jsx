@@ -17,10 +17,17 @@ import {
   LoaderCircle,
   ChevronRight,
   UploadCloud,
+  Video,
 } from 'lucide-react';
 import { api } from './services/api';
 import { loadSession, login, register, logout } from './store/slices/authSlice';
-import { fetchMeetings, fetchMeeting, uploadMeeting } from './store/slices/meetingSlice';
+import {
+  fetchMeetings,
+  fetchMeeting,
+  uploadMeeting,
+  scheduleNotetaker,
+  stopNotetaker,
+} from './store/slices/meetingSlice';
 import {
   fetchActions,
   updateAction,
@@ -415,8 +422,91 @@ function UploadPage() {
         </button>
         {m.error && <p className="error-text">{m.error}</p>}
       </form>
+      <NotetakerForm />
     </>
   );
+}
+// Nylas Notetaker: a bot joins the call, records it, and the transcript runs through the same analysis.
+function NotetakerForm() {
+  const d = useDispatch(),
+    nav = useNavigate();
+  const [title, setTitle] = useState(''),
+    [meetingLink, setMeetingLink] = useState(''),
+    [joinTime, setJoinTime] = useState(''),
+    [error, setError] = useState(''),
+    [busy, setBusy] = useState(false);
+  const submit = (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    d(
+      scheduleNotetaker({
+        title,
+        meetingLink,
+        joinTime: joinTime ? new Date(joinTime).toISOString() : undefined,
+      }),
+    )
+      .unwrap()
+      .then((x) => nav(`/meetings/${x._id}`))
+      .catch((err) => setError(err.message))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <form className="panel" onSubmit={submit} style={{ marginTop: 18 }}>
+      <span className="eyebrow">LIVE MEETING</span>
+      <h3>Send a notetaker to a live meeting</h3>
+      <p>
+        A Nylas Notetaker joins your Zoom, Google Meet or Teams call, records it, and the transcript
+        is analysed automatically when the meeting ends. Admit the bot when it asks to join.
+      </p>
+      <label className="field-label">
+        Meeting title
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="e.g. Sprint planning"
+        />
+      </label>
+      <label className="field-label">
+        Meeting link
+        <input
+          type="url"
+          value={meetingLink}
+          onChange={(e) => setMeetingLink(e.target.value)}
+          placeholder="https://meet.google.com/abc-defg-hij"
+          required
+        />
+      </label>
+      <label className="field-label">
+        Join at (leave empty to join now)
+        <input
+          type="datetime-local"
+          value={joinTime}
+          onChange={(e) => setJoinTime(e.target.value)}
+        />
+      </label>
+      <button className="primary wide" disabled={!meetingLink || busy}>
+        {busy ? (
+          <>
+            <LoaderCircle className="spin" size={17} /> Sending notetaker…
+          </>
+        ) : (
+          <>
+            <Video size={17} /> {joinTime ? 'Schedule notetaker' : 'Join meeting now'}
+          </>
+        )}
+      </button>
+      {error && <p className="error-text">{error}</p>}
+    </form>
+  );
+}
+function liveStatusText(meeting) {
+  const at = meeting.nylas?.joinTime && new Date(meeting.nylas.joinTime).toLocaleString();
+  if (meeting.processingStatus === 'scheduled')
+    return `Notetaker scheduled to join ${at || 'shortly'}. Admit it to the call when it asks.`;
+  if (meeting.processingStatus === 'recording')
+    return 'Notetaker is in the meeting. The transcript is analysed once the meeting ends.';
+  return `Processing status: ${meeting.processingStatus}.`;
 }
 function MeetingPage() {
   const { id } = useParams(),
@@ -441,13 +531,29 @@ function MeetingPage() {
   }, [m.current, m.actions, id]);
   const meeting = data?.meeting;
   useEffect(() => {
-    if (!['queued', 'processing'].includes(meeting?.processingStatus)) return;
-    const t = setInterval(() => {
-      d(fetchMeeting(id));
-      d(fetchActions({ meetingId: id }));
-    }, 3000);
+    const status = meeting?.processingStatus;
+    // A live Nylas meeting can last an hour, so poll it less often than a processing job.
+    const live = ['scheduled', 'recording'].includes(status);
+    if (!live && !['queued', 'processing'].includes(status)) return;
+    const t = setInterval(
+      () => {
+        if (live) api.post(`/meetings/${id}/nylas/sync`).catch(() => {});
+        d(fetchMeeting(id));
+        d(fetchActions({ meetingId: id }));
+      },
+      live ? 15000 : 3000,
+    );
     return () => clearInterval(t);
   }, [meeting?.processingStatus, id]);
+  const [stopping, setStopping] = useState(false);
+  const stop = () => {
+    setStopping(true);
+    d(stopNotetaker(id))
+      .unwrap()
+      .then(() => d(fetchMeeting(id)))
+      .catch((e) => alert(e.message))
+      .finally(() => setStopping(false));
+  };
   const items = acts.items.filter((a) => String(a.meetingId?._id || a.meetingId) === id);
   return (
     <>
@@ -472,7 +578,14 @@ function MeetingPage() {
             <div className="panel summary-panel">
               <span className="eyebrow">AI MEETING BRIEF</span>
               <h3>Summary</h3>
-              <p>{meeting.summary || `Processing status: ${meeting.processingStatus}.`}</p>
+              <p>{meeting.summary || liveStatusText(meeting)}</p>
+              {['scheduled', 'recording'].includes(meeting.processingStatus) && (
+                <button className="secondary" onClick={stop} disabled={stopping}>
+                  {meeting.processingStatus === 'scheduled'
+                    ? 'Cancel notetaker'
+                    : 'Stop recording & analyze'}
+                </button>
+              )}
               <div className="decision-list">
                 <h4>Decisions</h4>
                 {meeting.decisions?.length ? (

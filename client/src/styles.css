@@ -522,6 +522,11 @@ a {
   background: #fff5df;
   color: #a87822;
 }
+.status-badge.scheduled,
+.status-badge.recording {
+  background: #ecefff;
+  color: #4f5fc4;
+}
 .empty-state {
   display: flex;
   align-items: center;
