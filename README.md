@@ -1,21 +1,23 @@
 # Autonomous Meeting Intelligence & Action Tracker
 
-A React + Redux Toolkit and Node/Express application that turns transcripts or meeting recordings into summaries, decisions and evidence-linked action items, then creates Jira Cloud issues after human approval.
+A React + Redux Toolkit and Node/Express application that turns meeting recordings and live calls into summaries, decisions and evidence-linked action items, then creates Jira Cloud issues after human approval.
 
-> **Architecture note:** this edition follows the PUC/project document's core architecture: React + Redux Toolkit → Express API (Zoom connector, Cloudflare R2 storage, in-process jobs) → transcription/LLM → MongoDB → Jira REST API → Jira sync → dashboard. External services need credentials and local services must be running. No third-party API key is bundled.
+> **Architecture:** React + Redux Toolkit → Express API (file upload + Nylas notetaker, GridFS storage, in-process jobs) → OpenAI transcription/LLM → MongoDB → Jira REST API → Jira sync → dashboard. External services need credentials and local services must be running. No third-party API key is bundled.
 
 ## Implemented modules
 
 - **Authentication & workspace:** register/login, bcrypt password hashing, JWT in HTTP-only cookie, authenticated APIs, per-user data filters.
-- **Zoom connector:** a Zoom Server-to-Server OAuth app lists cloud recordings and imports them. Zoom's own transcript (with speaker names) is used when present; otherwise the audio is copied to R2 and transcribed. Recording audio lives in a Cloudflare R2 bucket (any S3-compatible store works, including AWS S3).
+- **Meeting upload:** upload an audio or video recording. The file is streamed into MongoDB GridFS and queued for processing. No external storage account is needed.
+- **Live notetaker (Nylas):** dispatch a Nylas Notetaker bot to a Zoom, Google Meet or Microsoft Teams meeting link, immediately or at a scheduled time. When the meeting ends the speaker-labelled transcript is delivered by webhook (with a polling fallback for localhost) and analysed automatically.
 - **Processing jobs:** an in-process queue in the API runs one meeting at a time. Jobs still queued or running when the API stops are resumed on the next start. No Redis or separate worker is needed.
-- **Transcription:** OpenAI audio transcription endpoint with timestamped segments for supported audio files. Video files are accepted, but transcription provider compatibility depends on media/container/size; convert unsupported video audio tracks to a supported audio file if the provider rejects it.
-- **AI analysis:** strict structured JSON schema for summary, decisions, action items, owners, deadlines, priority, timestamps, source-line IDs, speaker counts and approximate meeting-level sentiment/engagement. Without `OPENAI_API_KEY`, a conservative heuristic fallback is used for transcript-only input.
+- **Transcription:** OpenAI audio transcription endpoint with timestamped segments. Video files are accepted, but transcription provider compatibility depends on media/container/size; convert unsupported video audio tracks to a supported audio file if the provider rejects it.
+- **Speaker identification:** because speech-to-text yields no speaker names, an LLM step infers them from self-introductions, direct address and the flow of the conversation, accepting only names that appear in the meeting and leaving uncertain lines as `Unknown`.
+- **AI analysis:** strict structured JSON schema for summary, decisions, action items, owners, deadlines, priority, timestamps, source-line IDs, speaker counts and approximate meeting-level sentiment/engagement. Every action item is verified against a real transcript line before it is kept. Without `OPENAI_API_KEY`, a conservative heuristic fallback is used for transcript-only input.
 - **Evidence-linked workspace:** transcript lines, timestamps, decision summary, action timeline, review state and source evidence.
 - **Action review:** edit, approve, reject and filter action items before ticket creation.
 - **Jira:** server-side API token, connection validation, project lookup, create approved issue, preserve issue key/URL and sync status/assignee/priority on demand.
 - **Dashboard & analytics:** recent meetings, processing states, review queue counts, Jira issue counts, speaker participation counts and task completion counts.
-- **Reliability/security foundations:** backend-only secrets, Helmet, rate limiting on auth, resumable jobs, processing failure state with manual retry and per-user resource queries.
+- **Reliability/security foundations:** backend-only secrets, Helmet, rate limiting on auth, HMAC-verified Nylas webhooks, resumable jobs, processing failure state with manual retry and per-user resource queries.
 
 ## Architecture
 
@@ -29,11 +31,13 @@ React + React Router + Redux Toolkit
   └─ uiSlice: selected evidence/action
           │ Axios + HTTP-only cookie
           ▼
-Node.js + Express API ── MongoDB/Mongoose
+Node.js + Express API ── MongoDB/Mongoose (+ GridFS media)
           │
-          ├─ Zoom import → Cloudflare R2 → in-process job queue
-          │                                    ├─ speech-to-text (or Zoom transcript)
-          │                                    └─ LLM structured extraction
+          ├─ Upload (Multer → GridFS) ─┐
+          ├─ Nylas notetaker + webhook ─┤→ in-process job queue
+          │                             │   ├─ OpenAI speech-to-text
+          │                             │   ├─ LLM speaker identification
+          │                             │   └─ LLM structured extraction
           ├─ action review APIs
           ├─ Jira REST API → issue key/status mapping
           └─ Jira sync API → MongoDB → dashboard
@@ -44,11 +48,10 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/API.md`](docs/API.
 ## Prerequisites
 
 - Node.js 20+ and npm
-- MongoDB running locally or a MongoDB URI
-- A Cloudflare R2 bucket and an R2 API token with Object Read & Write on it (for Zoom recordings). The free tier covers 10 GB of storage per month.
-- Optional: a Zoom Server-to-Server OAuth app for the Zoom connector
-- OpenAI API key for LLM extraction and audio transcription (optional for transcript-only heuristic demo)
+- MongoDB running locally or a MongoDB URI (also stores uploaded media in GridFS)
+- OpenAI API key for LLM extraction and audio transcription (optional for the transcript-only heuristic demo)
 - Jira Cloud site, account email and Jira API token for Jira integration
+- Optional: a Nylas account and API key for the live-meeting notetaker
 
 ## Run locally (Windows PowerShell)
 
@@ -67,22 +70,23 @@ PORT=5000
 CLIENT_ORIGIN=http://localhost:5173
 MONGODB_URI=mongodb://127.0.0.1:27017/meeting_intelligence
 JWT_SECRET=replace-with-a-long-random-secret
-AWS_REGION=auto
-AWS_ACCESS_KEY_ID=your-r2-access-key-id
-AWS_SECRET_ACCESS_KEY=your-r2-secret-access-key
-S3_BUCKET=your-bucket-name
-S3_ENDPOINT=https://<cloudflare-account-id>.r2.cloudflarestorage.com
-ZOOM_ACCOUNT_ID=your-zoom-account-id
-ZOOM_CLIENT_ID=your-zoom-client-id
-ZOOM_CLIENT_SECRET=your-zoom-client-secret
-ZOOM_USER_ID=me
+MAX_UPLOAD_MB=25
+
 OPENAI_API_KEY=your_openai_api_key
 OPENAI_MODEL=gpt-4o-mini
 OPENAI_TRANSCRIPTION_MODEL=whisper-1
+
 JIRA_BASE_URL=https://your-domain.atlassian.net
 JIRA_EMAIL=your-atlassian-email
 JIRA_API_TOKEN=your-jira-api-token
 JIRA_DEFAULT_PROJECT_KEY=YOURPROJECT
+
+# Optional: live-meeting notetaker
+NYLAS_API_KEY=your-nylas-api-key
+NYLAS_API_URI=https://api.us.nylas.com
+NYLAS_WEBHOOK_SECRET=your-nylas-webhook-secret
+NYLAS_NOTETAKER_NAME=Meeting Intelligence Notetaker
+NYLAS_POLL_SECONDS=120
 ```
 
 Start MongoDB, then start the API in terminal 1. Background processing runs inside the API process:
@@ -90,8 +94,6 @@ Start MongoDB, then start the API in terminal 1. Background processing runs insi
 ```powershell
 npm run dev
 ```
-
-Meetings are imported from Zoom, so the `ZOOM_*` settings are required. R2 is needed when a recording has no Zoom transcript and its audio must be transcribed.
 
 ### 2. Start the frontend
 
@@ -103,29 +105,24 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Register a local account, import a Zoom recording, review the evidence-linked tasks, approve an item, and create a Jira issue.
+Open `http://localhost:5173`. Register a local account, upload a recording (or send a notetaker to a live meeting), review the evidence-linked tasks, approve an item, and create a Jira issue.
 
 Optional frontend API override: copy `client/.env.example` to `client/.env` and set `VITE_API_URL=http://localhost:5000/api`.
 
-## Cloudflare R2 setup
+## Uploading a meeting
 
-1. Sign in at dash.cloudflare.com and open **R2 Object Storage**. Enabling R2 the first time asks for a payment method; usage under the free tier is not charged.
-2. **Create bucket**, give it a name (e.g. `meeting-intel-recordings`) and keep it private (no public access).
-3. Back on the R2 overview, open **Manage API tokens → Create API token**. Choose **Object Read & Write**, limit it to your bucket, and create it.
-4. Copy the **Access Key ID** and **Secret Access Key** into `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; the secret is shown only once.
-5. Copy the **S3 API endpoint** (`https://<account-id>.r2.cloudflarestorage.com`, shown on the token page or the bucket's settings) into `S3_ENDPOINT`, and the bucket name into `S3_BUCKET`. Keep `AWS_REGION=auto`.
+1. Open **Upload meeting**.
+2. Give the meeting a title and choose an audio or video file (up to `MAX_UPLOAD_MB`, default 25 MB).
+3. Click **Upload & analyze**. The meeting is queued, transcribed and analysed in the background; the page updates as the status moves from `queued` → `processing` → `completed`.
 
-The `AWS_*` variable names are the ones the S3 SDK reads; R2 speaks the S3 API, so they hold your R2 keys. To use AWS S3 instead, leave `S3_ENDPOINT` empty and set a real AWS region and IAM keys.
+## Live notetaker (Nylas) setup
 
-## Zoom setup
+The live-meeting feature is optional and only active when `NYLAS_API_KEY` is set.
 
-1. In the Zoom App Marketplace, choose **Develop → Build App → Server-to-Server OAuth**.
-2. Add the cloud recording read scopes (`cloud_recording:read:list_user_recordings:admin` and `cloud_recording:read:recording:admin`, or `recording:read:admin` on older apps) and activate the app.
-3. Copy the account ID, client ID and client secret into `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` in **server/.env only**. `ZOOM_USER_ID` picks whose recordings are listed (`me`, a Zoom user ID, or an email address).
-4. In Zoom settings, turn on cloud recording and **Create audio transcript** so imports come with speaker names.
-5. Restart the API, open **Zoom recordings**, and click **Import & analyze** on a recording.
-
-The Zoom credentials are account-wide: any signed-in app user can list and import the configured Zoom user's recordings.
+1. Create a Nylas account and copy your **API key** into `NYLAS_API_KEY`. Use `https://api.eu.nylas.com` for `NYLAS_API_URI` if your Nylas region is the EU.
+2. To receive results via webhook (recommended when the server is publicly reachable), create a Nylas webhook for the `notetaker.*` events pointing at `https://<your-host>/api/webhooks/nylas`, and put its signing secret in `NYLAS_WEBHOOK_SECRET`.
+3. On localhost (where webhooks cannot reach the server), leave `NYLAS_POLL_SECONDS` set; the server polls Nylas for results instead.
+4. In the app, open **Upload meeting → Send a notetaker to a live meeting**, paste a Zoom/Meet/Teams link and (optionally) a join time. Admit the bot when it asks to join. When the meeting ends, its transcript is analysed like any uploaded meeting.
 
 ## Jira setup
 
@@ -140,8 +137,9 @@ Jira permissions, required custom fields, issue type names and available priorit
 ## API overview
 
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
-- `GET /api/meetings`, `GET /api/meetings/:id`, `POST /api/meetings/:id/retry`
-- `GET /api/zoom/status`, `GET /api/zoom/recordings`, `POST /api/zoom/recordings/import`
+- `POST /api/meetings/upload`, `GET /api/meetings`, `GET /api/meetings/:id`, `POST /api/meetings/:id/retry`
+- `POST /api/meetings/nylas`, `POST /api/meetings/:id/nylas/sync`, `POST /api/meetings/:id/nylas/stop`
+- `POST /api/webhooks/nylas` (Nylas event callback; GET for the challenge handshake)
 - `GET /api/action-items`, `PATCH /api/action-items/:id`, `POST /api/action-items/:id/approve`, `POST /api/action-items/:id/reject`
 - `GET /api/jira/status`, `POST /api/jira/connect`, `POST /api/jira/action-items/:id`, `GET /api/jira/issues`, `POST /api/jira/sync`
 - `GET /api/analytics/overview`, `GET /api/health`
@@ -149,8 +147,9 @@ Jira permissions, required custom fields, issue type names and available priorit
 ## Current boundaries
 
 - Jira API-token authentication is used for a single configured Jira integration, not a full Atlassian OAuth consent flow.
-- Status synchronization is on demand (**Sync statuses**); there is no push-based webhook.
-- Media transcription requires a working OpenAI API key and provider-supported media (the OpenAI transcription API accepts files up to 25 MB, so long Zoom meetings without a Zoom transcript may be rejected). Transcription is not run offline.
+- Status synchronization is on demand (**Sync statuses**); there is no push-based Jira webhook.
+- Media transcription requires a working OpenAI API key and provider-supported media (the OpenAI transcription API accepts files up to 25 MB). Transcription is not run offline.
+- Live-meeting results depend on the Nylas service; on localhost they arrive via polling rather than webhooks.
 - Jobs run in the API process one at a time. Running several API instances would need a shared queue to avoid processing the same meeting twice.
 - Sentiment and engagement are approximate model-generated indicators, not validated psychological assessments.
 - This is a development scaffold, not a production deployment. Before public deployment add HTTPS, CSRF protections appropriate to the chosen cookie strategy, workspace roles/invitations, secure file storage/retention policies, tests, monitoring, and a managed secret store.
